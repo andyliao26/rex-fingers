@@ -1702,8 +1702,15 @@ function M.setup(user)
       end
     end
   end
-  for _, key in ipairs({ "escape", "q", "ctrl+c", "space", opts.key, opts.window_key }) do
-    if key then rex.bind(local_mode .. "/" .. key, "rex_fingers_key", { key = "escape" }) end
+  local cancel_keys = { "escape", "q", "ctrl+c", "space" }
+  for _, trigger in ipairs({ opts.key, opts.window_key }) do
+    if trigger then
+      -- A trigger from another mode needs only its key sequence here.
+      cancel_keys[#cancel_keys + 1] = trigger:match("^[a-z0-9_-]+/(.+)$") or trigger
+    end
+  end
+  for _, key in ipairs(cancel_keys) do
+    rex.bind(local_mode .. "/" .. key, "rex_fingers_key", { key = "escape" })
   end
 
   -- The same keys in the key mode of a run on a host. The mode is
@@ -1723,9 +1730,7 @@ function M.setup(user)
         end
       end
     end
-    for _, key in ipairs({ "escape", "q", "ctrl+c", "space", opts.key, opts.window_key }) do
-      if key then mode_bind(key, "escape") end
-    end
+    for _, key in ipairs(cancel_keys) do mode_bind(key, "escape") end
   end
 end
 
