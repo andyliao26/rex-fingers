@@ -50,37 +50,23 @@ screen; `press` returns `done`, `typed`, and `paste`.
 
 ### The keys
 
-There is no key mode. Rex cannot bind a key while an action runs, so
-`setup` binds every key when the config loads, as a Lua function through
-`rex.bind(key, fn)`. It binds them only when `overlay = "pane"` or
-`window_key` is set; a float with no window key binds none.
+Rex cannot register new bindings during an action. The plugin declares
+the exclusive `rex_fingers_local` mode at config load. The app enters it
+after drawing in-pane or whole-window hints. Hint letters and modifiers
+are scoped to the mode, so idle input continues through the app and its
+input method.
 
-- Each hint letter is bound plain and with each modifier whose action is
-  set. With a run on the focused pane, `press` runs `rex-fingers press
-  --tty T --typed ... --key K` and returns `true`; the program repaints,
-  or on a full hint restores the pane and runs the action.
-- `Escape`, `q`, and `Ctrl+C` run `finish` with restore.
-- `Enter` returns `true` and does nothing, so it does not run what is at
-  the prompt.
-- `Space` closes the run as `Escape` does. Typed during a run, it went
-  to the program unseen under a scrolled page and left the hints up. A
-  key handler cannot queue the app's `pane.send_key`, which would type
-  it and scroll the pane back: Rex lets only an action queue app
-  actions. Bound, Space does not return a scrolled pane when idle.
-- Nothing else is bound. During a run, a letter that is not a hint or a
-  capital with no action types into the pane, and the hints stay up.
-- With no run, every one of these functions returns nothing and Rex sends
-  the key to the pane.
-- `ctrl+b`, `key`, and `window_key` stay unbound, as they start
-  sequences.
+- A hint key calls `rex_fingers_key`, which runs `rex-fingers press` with
+  the saved capture. A full hint restores the panes, runs the action, and
+  leaves the mode. A partial hint keeps the mode active.
+- `Escape`, `q`, `Ctrl+C`, `Space`, and either trigger cancel the run and
+  leave the mode. Other keys stay out of the terminal until the mode exits.
+- An invocation from the CLI can draw hints without a client. A subsequent
+  CLI call to `rex_fingers_key` or `rex_fingers_cancel` handles that run.
 
-The action `rex_fingers_cancel` restores the pane from the palette or the
-CLI. The trigger key restores a run that is up.
-
-A key bound this way has a cost outside a run. The app sends it to the
-server and never hands it to the pane itself, so a declined key is typed
-but does not return a scrolled pane to its last row. REX-FACTS.md has the
-measurement. That is why only the keys a run needs are bound.
+Rex for Mac can show a key list while the mode is active. The floating
+single-pane overlay reads its own keys, and panes on a Rex host keep
+their existing reader or host key mode.
 
 ### A run left without restore
 

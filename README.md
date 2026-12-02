@@ -171,8 +171,9 @@ option.
   scrolled pane shows instead, at a cost: copy mode flashes, the hints
   come half a second later, a copied image on the clipboard is lost, and
   the Rex server must run on the app's machine.
-- In a scrolled pane, a key the plugin binds does not jump back to the
-  bottom. Scroll down, or type a key that is not a hint.
+- In-pane and whole-window hints use a Rex key mode while open. Rex may
+  show its mode key list. Closing the hints returns regular keys to the
+  app's input method.
 - Output a program prints while hints show stays on screen, and rows that
   scroll off keep their hint letters. `overlay = "float"` never writes to
   the pane, but hides its top two rows.

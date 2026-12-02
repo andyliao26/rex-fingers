@@ -72,7 +72,7 @@ with the terminal's `write`. REX-FACTS.md has the numbers of 2026-11-24.
 It cannot show what the app does: whether the reader is visible, where
 the app's own focus is, and the real round trip. For those, press the
 key in the app on a host's tab. To see what a run holds up meanwhile,
-send a bound key to a local pane once a second with `client.key` (see
+invoke a hint action on a local pane once a second with `client.action` (see
 "Press a key") and time each call.
 
 ## Draw in a pane by hand
@@ -96,22 +96,19 @@ pane is not always 80x24.
 
 ## Press a key
 
-A headless session has no app, but `client.key` sends a key press to the
-server's key functions, so it can press a hint. The `keys` case in
-`scripts/test_in_pane.sh` does that.
-
-`rex api call -s $S client.key
-'{"session_id":"'$S'","block_id":"'$B'","key":{"key":"escape","mods":"","consumed_mods":"","text":"","unshifted_codepoint":27,"composing":false,"action":"press"}}'`
-prints `handled`. It is `true` when a key function took the key, and
-`false` when the key went on to the pane, where it is typed. Names are W3C
-codes in snake_case: `key_a`, `enter`, `escape`.
+A headless session has no app to enter a key mode. The `keys` case in
+`scripts/test_in_pane.sh` checks ordinary keys through `client.key`
+and invokes the registered mode actions through `client.action`.
+It verifies the queued enter and exit actions, the copied value, and
+the restored pane for both scopes.
 
 ## Checks
 
-**No key mode.** `rex keymap --json | jq '[.bindings[] |
-select(.keys[0] | startswith("fingers/"))] | length'` must print 0, and
-`.modes` must not list `fingers`. Do not use `grep -c fingers/`: it also
-matches the source column, `rex-fingers/lua/...`.
+**Hint key mode.** The `config` case checks that the two triggers are
+bound, the local mode is exclusive, and the plugin has no global bindings
+for `client.key.forward`. In the app, verify that both triggers open
+the hints, Escape cancels, and letters can start IME composition after
+a pick or cancellation.
 
 **Stale hints.** `draw --begin` as above, then `rex do rex_fingers_cancel
 -s $S -b $B`. The pane must show no hint letters and `modes` must report

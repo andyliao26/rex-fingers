@@ -3,8 +3,8 @@
 # drives rex-fingers through the CLI the way the Lua plugin does, and
 # checks that the pane is back as it was: same text, autowrap and cursor
 # modes set, no capture or run file left. Most cases call press and restore
-# as the Lua keys would. The "keys" case sends real key events through
-# client.key, so the plugin must be loaded in the running config.
+# as the Lua keys would. The "keys" case checks the configured mode and
+# drives its actions through client.action on the running server.
 #
 #   sh scripts/test_in_pane.sh            # all cases
 #   sh scripts/test_in_pane.sh output     # cases whose name contains "output"
@@ -53,6 +53,10 @@ text() { rex capture -s "$S" -b "$B" --format=text --trim | sed -E 's/ +[0-9]{2}
 # whether a Lua key function took it. KEY is a W3C name in snake_case.
 send_key() {
   rex api call -s "$S" client.key "{\"session_id\":\"$S\",\"block_id\":\"$B\",\"key\":{\"key\":\"$1\",\"mods\":\"$2\",\"consumed_mods\":\"\",\"text\":\"$3\",\"unshifted_codepoint\":0,\"composing\":false,\"action\":\"press\"}}" | jq -r .handled
+}
+key_action() {
+  rex api call -s "$S" client.action "$(jq -nc --arg s "$S" --arg b "$B" --arg action "$1" --argjson args "$2" \
+    '{session_id:$s, block_id:$b, action:$action, args:$args, origin:"key"}')"
 }
 # current writes the pane's VT as it is now, what the Lua side passes to
 # press and restore as --current-file, and sets CUR.
@@ -302,28 +306,46 @@ if begin_case "window scope: two panes drawn, pressed, restored"; then
   end_case
 fi
 
-if begin_case "keys: a run takes hint, Enter, and Escape; an idle pane keeps its keys"; then
+if begin_case "keys: hints use a mode and an idle pane keeps its keys"; then
   type_line 'clear; echo /tmp/a; echo /tmp/b'; BEFORE=$(text)
   check "idle: Escape is not taken" [ "$(send_key escape '' '')" = false ]
-  check "idle: Space is not taken" [ "$(send_key space '' ' ')" = false ]
+  check "idle: a hint letter is not taken" [ "$(send_key key_j '' j)" = false ]
   rex send-key -s "$S" -b "$B" backspace; sleep 0.3
-  rex do rex_fingers -s "$S" -b "$B" scope=window >/dev/null 2>&1; sleep 1.5
-  H=$(hint_for tmp/b); check "a hint is drawn" [ -n "$H" ]
-  check "run: Enter is taken" [ "$(send_key enter '' '')" = true ]
-  check "run: a non-hint letter is not taken" [ "$(send_key key_n '' n)" = false ]
-  pbcopy </dev/null
-  check "run: the hint is taken" [ "$(send_key "key_$H" '' "$H")" = true ]
-  sleep 0.5; check "clipboard holds /tmp/b" [ "$(pbpaste)" = /tmp/b ]
-  check "after the pick: Escape is not taken" [ "$(send_key escape '' '')" = false ]
-  rex do rex_fingers -s "$S" -b "$B" scope=window >/dev/null 2>&1; sleep 1.5
-  check "Escape is taken" [ "$(send_key escape '' '')" = true ]
-  # Space closes a run, as Escape does.
-  rex do rex_fingers -s "$S" -b "$B" scope=window >/dev/null 2>&1; sleep 1.5
-  check "run: Space is taken" [ "$(send_key space '' ' ')" = true ]
-  sleep 0.5; check "Space ended the run" [ -z "$(hint_for tmp/b)" ]
-  # The n typed during the run is at the prompt.
-  rex send-key -s "$S" -b "$B" backspace
-  sleep 0.5
+  OUT=$(key_action rex_fingers '{"patterns":"url"}')
+  check "no hints: mode is not entered" [ "$(echo "$OUT" | jq -c '[.result.hints,.client_actions]')" = '[0,[]]' ]
+  COPY=/tmp/fingers-test-$$-copy
+  for scope in pane window; do
+    if [ "$scope" = window ]; then
+      B2=$(rex split -s "$S" -b "$B" --split=below --focus=false --json -- /bin/bash | jq -r '.block_ids[0]')
+      (B=$B2; sleep 0.5; type_line 'clear; echo /tmp/c; echo /tmp/d')
+      BEFORE2=$(B=$B2; text)
+    fi
+    ARGS=$(jq -nc --arg scope "$scope" --arg copy "/usr/bin/tee $COPY" \
+      '{scope:$scope,patterns:"path",copy_command:$copy}')
+    OUT=$(key_action rex_fingers "$ARGS")
+    check "$scope: trigger enters the hint mode" [ "$(echo "$OUT" | jq -r '.client_actions[-1].args.name')" = rex_fingers_local ]
+    if [ "$scope" = window ]; then
+      check "window: both panes have hints" [ "$(echo "$OUT" | jq -r '.result.panes')" = 2 ]
+      H=$(B=$B2; hint_for tmp/d); EXPECT=/tmp/d
+    else
+      H=$(hint_for tmp/b); EXPECT=/tmp/b
+    fi
+    check "$scope: a hint is drawn" [ -n "$H" ]
+    OUT=$(key_action rex_fingers_key "$(jq -nc --arg key "$H" '{key:$key}')")
+    check "$scope: picking leaves the hint mode" [ "$(echo "$OUT" | jq -r '.client_actions[-1].action')" = client.mode.exit ]
+    check "$scope: pick copies $EXPECT" [ "$(cat "$COPY")" = "$EXPECT" ]
+    check "$scope: picking restores the pane" same_text
+    rm -f "$COPY"
+    key_action rex_fingers "$ARGS" >/dev/null
+    OUT=$(key_action rex_fingers_key '{"key":"escape"}')
+    check "$scope: cancelling leaves the hint mode" [ "$(echo "$OUT" | jq -r '.client_actions[-1].action')" = client.mode.exit ]
+    check "$scope: cancelling restores the pane" same_text
+    if [ "$scope" = window ]; then
+      check "window: the second pane is restored" [ "$(B=$B2; text)" = "$BEFORE2" ]
+    fi
+  done
+  OUT=$(key_action rex_fingers_key '{"key":"escape"}')
+  check "stale mode: Escape leaves the mode" [ "$(echo "$OUT" | jq -r '.client_actions[-1].action')" = client.mode.exit ]
   end_case
 fi
 
@@ -341,12 +363,13 @@ count_hints() {
 }
 float_layers() { rex api call -s "$S" session.view '{}' | jq '[.windows[0].layers[] | select(.kind!="tiled")] | length'; }
 
-if begin_case "config: check passes, key bound, no fingers key mode"; then
+if begin_case "config: check passes, triggers bound, hint keys are modal"; then
   BEFORE=$(text)
   check "rex config check passes" rex config check
-  check "rex_fingers is bound" sh -c 'rex keymap | grep -q rex_fingers'
-  check "no fingers/ binding" [ "$(rex keymap --json | jq '[.bindings[] | select(.keys[0] | startswith("fingers/"))] | length')" = 0 ]
-  check "no fingers mode" [ "$(rex keymap --json | jq '.modes | tostring | test("\"fingers\"")')" = false ]
+  KEYMAP=$(rex keymap --json)
+  check "rex_fingers has two triggers" [ "$(echo "$KEYMAP" | jq '[.bindings[] | select(.action=="rex_fingers" and (.mode | not))] | length')" = 2 ]
+  check "no global plugin key forwarding" [ "$(echo "$KEYMAP" | jq '[.bindings[] | select(.action=="client.key.forward" and (.source | contains("rex-fingers")))] | length')" = 0 ]
+  check "local hint mode is exclusive" [ "$(echo "$KEYMAP" | jq -r '.modes[] | select(.name=="rex_fingers_local") | .exclusive')" = true ]
   end_case
 fi
 

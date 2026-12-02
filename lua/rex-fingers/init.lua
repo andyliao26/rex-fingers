@@ -7,11 +7,9 @@
 -- the captured pane with hints and closes itself once a hint is pressed.
 --
 -- With overlay = "pane", the program draws the hints into the focused
--- pane's own tty. The hint letters are function key bindings, bound once
--- when the config loads. While a run is active on the focused pane they take
--- the key; otherwise they return nothing and the key goes on to the pane.
--- The pane is repainted from the capture when a hint is picked or the run is
--- cancelled. There is no key mode, so Rex for Mac shows no key list.
+-- pane's own tty. Hint keys are bound in a mode entered only while the hints
+-- are up, so idle keys go through the client's normal input path. The pane
+-- is repainted when a hint is picked or the run is cancelled.
 --
 -- On a pane of a Rex host the tty and those key bindings are out of reach:
 -- the session runs on the host, this plugin on the app's machine. The
@@ -292,6 +290,8 @@ end
 -- The in-pane run. state holds one run per block: the argv the program
 -- needs on every call, and the hint letters typed so far.
 local state = {}
+-- Keep the active run reachable if its client clicks out of the pane.
+local local_runs = {}
 
 local function mode_set(modes, number)
   for _, m in ipairs(modes.modes or {}) do
@@ -306,7 +306,6 @@ local function exec(argv, ...)
   local full = {}
   for _, a in ipairs(argv) do full[#full + 1] = a end
   for _, a in ipairs({ ... }) do full[#full + 1] = a end
-  -- A key function may run 5 seconds; after that Rex drops the key.
   local r, err = rex.exec(full, { timeout = 4 })
   if not r then return nil, err end
   if not r.ok then return nil, "rex-fingers: " .. (r.stderr ~= "" and r.stderr or ("exit " .. tostring(r.code))) end
@@ -476,6 +475,7 @@ local function finish(block_id, run, restore)
   state[block_id] = nil
   for _, id in ipairs((run and run.blocks) or {}) do state[id] = nil end
   if not run then return end
+  if run.local_client then local_runs[run.local_client] = nil end
   local ok, err = true, nil
   if restore then
     ok, err = pcall(function() exec(run.argv("restore", currents(run))) end)
@@ -761,6 +761,19 @@ function M.setup(user)
   end
   -- The in-pane keys are bound only when a run can draw in a pane.
   local in_pane_keys = opts.overlay == "pane" or opts.window_key
+  local local_mode = "rex_fingers_local"
+
+  local function in_app(ctx)
+    return ctx.origin == "key" or ctx.origin == "palette"
+  end
+
+  local function cancel_local(run, ctx)
+    local ok, err = pcall(finish, run.origin, run, true)
+    if not ok then rex.log("error", "Fingers: " .. tostring(err)) end
+    if ctx and run.local_client and run.local_client == ctx.client_id and in_app(ctx) then
+      rex.client.queue("client.mode.exit")
+    end
+  end
 
   local function start(ctx, args, scope, host)
     if scope == "window" then
@@ -842,9 +855,9 @@ function M.setup(user)
       end
       -- The key toggles: with hints already up in the pane, it puts the
       -- pane back.
-      local active = state[ctx.block_id]
+      local active = local_runs[ctx.client_id] or state[ctx.block_id]
       if active then
-        finish(ctx.block_id, active, true)
+        cancel_local(active, ctx)
         return { closed = 1 }
       end
       -- With hints already up in a float, it sends that float Escape,
@@ -872,12 +885,26 @@ function M.setup(user)
         if args.follow_scroll == "false" then follow = false end
         -- A machine with no command that reads the clipboard cannot
         -- follow; the live screen is hinted then.
+        local result
         if follow then
-          local ok, result = pcall(follow_scroll, ctx, args, scope)
-          if ok then return result end
-          rex.log("warn", "Fingers: follow_scroll: " .. tostring(result))
+          local ok, value = pcall(follow_scroll, ctx, args, scope)
+          if ok then result = value
+          else rex.log("warn", "Fingers: follow_scroll: " .. tostring(value)) end
         end
-        return start(ctx, args, scope)
+        result = result or start(ctx, args, scope)
+        local run = state[ctx.block_id]
+        if run and in_app(ctx) then
+          local ok, err = pcall(rex.client.queue, "client.mode.enter", { name = local_mode })
+          if not ok then
+            cancel_local(run)
+            error(err, 0)
+          end
+          if ctx.client_id then
+            run.local_client = ctx.client_id
+            local_runs[ctx.client_id] = run
+          end
+        end
+        return result
       end
       -- The float runs the program on the session's machine, where the
       -- binary path set here may not exist.
@@ -912,19 +939,16 @@ function M.setup(user)
     rex.bind(opts.window_key, "rex_fingers", { scope = "window" })
   end
 
-  -- The in-pane keys, used by overlay = "pane" and by window scope under
-  -- either overlay. They are function bindings with no key mode, so Rex
-  -- lists no keys. Rex cannot bind a key while a run is active, so every
-  -- key below is bound when the config loads. Each one checks for a run on
-  -- the focused pane: with none it returns nothing, and Rex hands the key
-  -- to the pane as if it were unbound.
   rex.action{
     name = "rex_fingers_cancel",
     title = "Fingers: Cancel",
     run = function(ctx)
-      local run = state[ctx.block_id]
-      if not run then pcall(recover_pane, opts, ctx) end
-      finish(ctx.block_id, run, true)
+      local run = local_runs[ctx.client_id] or state[ctx.block_id]
+      if run then
+        cancel_local(run, ctx)
+      elseif ctx.block_id then
+        pcall(recover_pane, opts, ctx)
+      end
     end,
   }
 
@@ -956,15 +980,13 @@ function M.setup(user)
     if r.error then error("Fingers: " .. r.error, 0) end
   end
 
-  -- press runs a hint key and takes it. A key that lands while the
-  -- previous one still runs is dropped, not raced, and also taken, so the
-  -- letter does not reach the pane. A busy mark older than 5 seconds, the
-  -- longest a key function runs, is stale.
+  -- Ignore a second hint while the previous one runs. Let a stale mark
+  -- expire if Rex interrupted the previous action.
   local function press(ctx, key, mod)
     local run = state[ctx.block_id]
-    if not run then return nil end
+    if not run then return end
     local now = os.time()
-    if run.busy and now - run.busy < 5 then return true end
+    if run.busy and now - run.busy < 5 then return end
     run.busy = now
     local ok, err = pcall(handle, ctx, run, key, mod)
     run.busy = nil
@@ -972,14 +994,13 @@ function M.setup(user)
       rex.log("error", "Fingers: " .. tostring(err))
       if state[ctx.block_id] == run then pcall(finish, ctx.block_id, run, true) end
     end
-    return true
   end
 
   -- A run on a pane of a Rex host. The app sends a host tab's plain keys
   -- to the host's server, where this plugin binds nothing. So a floating
   -- pane on the host, the reader, takes the focus and prints each key it
   -- is sent as two hex digits. The action stays alive, reads that pane,
-  -- and presses each key as the key functions do on a local pane.
+  -- and presses each key as the mode actions do on a local pane.
   --
   -- Rex stops an action after 30 seconds without running any more of it,
   -- so nothing here may count on its own cleanup:
@@ -1637,37 +1658,33 @@ function M.setup(user)
     end,
   }
 
-  -- cancel puts the pane back and takes the key.
-  local function cancel(ctx)
-    local run = state[ctx.block_id]
-    if not run then return nil end
-    pcall(finish, ctx.block_id, run, true)
-    return true
-  end
-
-  -- swallow takes a key during a run, so it does not type into the pane.
-  local function swallow(ctx)
-    if state[ctx.block_id] then return true end
-    return nil
-  end
-
-  -- A float with no window key reads its own keys, so nothing below is
-  -- bound and no key the user types passes through Lua.
+  -- A float with no window key reads its own keys.
   if not in_pane_keys then return end
 
-  -- Never bind a key that starts or ends a sequence: tmux's prefix, or the
-  -- keys that open fingers.
-  local reserved = { ["ctrl+b"] = true }
-  if opts.key then reserved[opts.key] = true end
-  if opts.window_key then reserved[opts.window_key] = true end
-  local function bind_key(key, fn)
-    if not reserved[key] then rex.bind(key, fn) end
-  end
+  rex.mode(local_mode, { exclusive = true })
+  rex.action{
+    name = "rex_fingers_key",
+    title = "Fingers: Hint Key",
+    args = { key = "string", modifier = "string?" },
+    run = function(ctx, args)
+      local focused = state[ctx.block_id]
+      local run = local_runs[ctx.client_id] or focused
+      if run then
+        if args.key == "escape" or run ~= focused then
+          cancel_local(run)
+        else
+          press(ctx, args.key, args.modifier or "main")
+        end
+      elseif ctx.block_id then
+        pcall(recover_pane, opts, ctx)
+      end
+      if in_app(ctx) and (not run or state[run.origin] ~= run) then
+        rex.client.queue("client.mode.exit")
+      end
+    end,
+  }
 
-  -- A modifier gets a hint binding only when its action is set. Every
-  -- layout leaves out c, i, m, q, and n. A key that is no hint is not
-  -- bound: a bound key does not return a scrolled pane to its last row
-  -- (REX-FACTS.md), so during a run it types into the pane instead.
+  -- Only the active hint mode binds letters and their enabled modifiers.
   local mods = { { "", "main" } }
   for _, m in ipairs({ { "shift+", "shift" }, { "ctrl+", "ctrl" }, { "alt+", "alt" } }) do
     if opts[m[2] .. "_action"] ~= "" then mods[#mods + 1] = m end
@@ -1680,15 +1697,14 @@ function M.setup(user)
     if hinted[key] then
       for _, m in ipairs(mods) do
         if not (key == "q" and m[2] == "main") and not (key == "c" and m[2] == "ctrl") then
-          bind_key(m[1] .. key, function(ctx) return press(ctx, key, m[2]) end)
+          rex.bind(local_mode .. "/" .. m[1] .. key, "rex_fingers_key", { key = key, modifier = m[2] })
         end
       end
     end
   end
-  -- Space closes the hints too: typed during a run, it went to the
-  -- program unseen under a scrolled page. Bound, it does not return a
-  -- scrolled pane when no run is up.
-  for _, key in ipairs({ "escape", "q", "ctrl+c", "space" }) do bind_key(key, cancel) end
+  for _, key in ipairs({ "escape", "q", "ctrl+c", "space", opts.key, opts.window_key }) do
+    if key then rex.bind(local_mode .. "/" .. key, "rex_fingers_key", { key = "escape" }) end
+  end
 
   -- The same keys in the key mode of a run on a host. The mode is
   -- exclusive: a key it does not bind does nothing while the hints are
@@ -1711,8 +1727,6 @@ function M.setup(user)
       if key then mode_bind(key, "escape") end
     end
   end
-  -- Enter stays taken: one that reached the pane would run the prompt.
-  bind_key("enter", swallow)
 end
 
 return M
